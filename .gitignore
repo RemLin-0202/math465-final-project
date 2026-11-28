@@ -1,0 +1,11 @@
+# data (too large for GitHub; regenerate with preprocess.py / center.py)
+*.csv
+*.json
+
+# results
+*.png
+
+# python / OS
+__pycache__/
+*.py[cod]
+.DS_Store
