@@ -1,24 +1,46 @@
 """Neighborhood graph on the converged initial conditions.
 
 Usage:
-    python epsilon_graph.py <value> <mode>
+    python graph.py <value> <mode>
 
-    mode 0  epsilon graph : value = epsilon   A_ij = 1 if 0 < ||x_i - x_j|| <= eps
+    mode 0  epsilon graph : value = epsilon   A_ij = 1 if 0 < d(i,j) <= eps
     mode 1  kNN graph     : value = k         A_ij = 1 if j is among i's k nearest
                                               neighbors OR i is among j's
     mode 2  mutual kNN    : value = k         A_ij = 1 if j is among i's k nearest
                                               neighbors AND i is among j's
 
-    e.g.  python epsilon_graph.py 50 0     (epsilon = 50)
-          python epsilon_graph.py 10 2     (mutual kNN, k = 10)
+    e.g.  python graph.py 1.0 0    (epsilon = 1.0, dimensionless)
+          python graph.py 10 2     (mutual kNN, k = 10)
+
+Input: DATA_FILE is taken to be the output of center.py, already scaled to
+dimensionless coordinates (positions / R0, momenta / P0). No rescaling is done
+here: plain Euclidean distance on the file's x, y, z, px, py, pz is used for
+both the epsilon test and the kNN neighbor selection, which equals
+    d(i,j)^2 = ||r_i - r_j||^2 / R0^2 + ||p_i - p_j||^2 / P0^2
+So epsilon is dimensionless (the median nearest-neighbor distance among the
+converged points is about 0.43).
 
 Steps
     1. Load DATA_FILE and keep converged == 1.
     2. Build the 0/1 adjacency matrix for the chosen graph.
     3. Form the graph Laplacian  L = D - A  (or L_sym = I - D^-1/2 A D^-1/2).
     4. Compute ALL n eigenvalues of L (dense symmetric solver) and save them to
-       eigenvalues_<graph><value>_<LAPLACIAN>.csv, where <graph> is eps, knn
-       or mknn (e.g. eigenvalues_eps50_unnormalized.csv).
+       eigenvalues_<method>_<value>.csv, where <method> is eps, knn or mknn
+       (e.g. eigenvalues_eps_1.csv, eigenvalues_mknn_10.csv). The file name
+       does not include LAPLACIAN, so switching it overwrites the same file.
+    5. Save the connected-component label of every converged point to
+       components_<method>_<value>.csv (e.g. components_mknn_10.csv), columns:
+           row             0-based data row in DATA_FILE (header not counted),
+                           so df.iloc[row] is the point; center.py keeps the row
+                           order, so this is also the row in new_big_results.csv
+           component       component id, numbered by size: 0 = largest
+           component_size  number of points in that component
+           in_main         1 if the point is in the largest component, else 0
+    6. Save the eigenvectors of the lowest N_VEC eigenvalues to
+       eigenvectors_<method>_<value>.csv: a column `row` (as above) and one
+       column per eigenvalue index, v0, v1, ..., so column vi is the
+       eigenvector of row i of the eigenvalue file. Eigenvectors of a repeated
+       eigenvalue (e.g. the zeros) are an arbitrary basis of its eigenspace.
 
 The multiplicity of eigenvalue 0 equals the number of connected components
 (isolated points count as components). As a cross-check, the components are
@@ -38,16 +60,19 @@ from scipy.sparse import csgraph, csr_matrix
 from scipy.spatial import cKDTree
 
 # ---------------- settings ----------------
-DATA_FILE = "new_big_results_centered.csv"
+DATA_FILE = "centered_results.csv"   # output of center.py (dimensionless)
 LAPLACIAN = "unnormalized"   # "unnormalized" (L = D - A) or "sym" (L_sym)
 ZERO_TOL = 1e-8              # eigenvalues with |lambda| below this count as zero
 COORDS = ["x", "y", "z", "px", "py", "pz"]
+N_VEC = 200                  # eigenvectors saved for the lowest N_VEC eigenvalues
 # ------------------------------------------
 
 
 def load_points(path):
+    """Converged points, plus their 0-based row numbers in the data file."""
     df = pd.read_csv(path)
-    return df.loc[df["converged"] == 1, COORDS].to_numpy()
+    conv = df[df["converged"] == 1]
+    return conv[COORDS].to_numpy(), conv.index.to_numpy()
 
 
 def epsilon_adjacency(X, eps):
@@ -81,7 +106,8 @@ MODES = {0: ("eps", "epsilon graph, epsilon"),
 
 
 def parse_args(argv):
-    usage = "usage: python epsilon_graph.py <value> <mode>   (mode 0=epsilon, 1=kNN, 2=mutual kNN)"
+    usage = ("usage: python graph.py <value> <mode>   (mode 0=epsilon, 1=kNN, 2=mutual kNN)\n"
+             "  epsilon is a dimensionless phase-space distance (see center.py)")
     if len(argv) != 3:
         raise SystemExit(usage)
     try:
@@ -116,9 +142,9 @@ def main():
     value, mode = parse_args(sys.argv)
     tag, desc = MODES[mode]
 
-    X = load_points(DATA_FILE)
+    X, rows = load_points(DATA_FILE)
     n = len(X)
-    print(f"Converged points: n = {n}, dimension = {X.shape[1]}")
+    print(f"Converged points: n = {n}, dimension = {X.shape[1]}, file = {DATA_FILE}")
 
     A = build_graph(X, value, mode)
     deg = np.asarray(A.sum(axis=1)).ravel()
@@ -128,17 +154,30 @@ def main():
     print(f"  isolated points   : {(deg == 0).sum()}")
 
     n_comp, labels = csgraph.connected_components(A, directed=False)
-    sizes = np.sort(np.bincount(labels))[::-1]
+    # renumber components by size, so component 0 is the largest
+    counts = np.bincount(labels)
+    order = np.argsort(-counts, kind="stable")
+    rank = np.empty_like(order)
+    rank[order] = np.arange(n_comp)
+    comp = rank[labels]
+    sizes = counts[order]
     print(f"  connected components (graph search): {n_comp}")
     print(f"  largest component sizes: {sizes[:10].tolist()}")
+
+    comp_out = f"components_{tag}_{value:g}.csv"
+    pd.DataFrame({"row": rows, "component": comp,
+                  "component_size": sizes[comp],
+                  "in_main": (comp == 0).astype(int)}).to_csv(comp_out, index=False)
+    print(f"  component labels saved to {comp_out}")
 
     L = graph_laplacian(A, LAPLACIAN)
     print(f"\nComputing all {n} eigenvalues of the {LAPLACIAN} Laplacian ...")
     t0 = time.time()
     vals = eigh(L.toarray(), eigvals_only=True)   # ascending order
     print(f"  done in {time.time() - t0:.1f} s")
+    print(f"  number of eigenvalues: {len(vals)}")
 
-    out = f"eigenvalues_{tag}{value:g}_{LAPLACIAN}.csv"
+    out = f"eigenvalues_{tag}_{value:g}.csv"
     pd.DataFrame({"index": np.arange(n), "eigenvalue": vals}).to_csv(
         out, index=False, float_format="%.12e")
 
@@ -148,6 +187,15 @@ def main():
     if n_zero != n_comp:
         print("  Warning: these differ; check ZERO_TOL.")
     print(f"Eigenvalues saved to {out}")
+
+    m = min(N_VEC, n)
+    print(f"\nComputing eigenvectors of the lowest {m} eigenvalues ...")
+    t0 = time.time()
+    _, vecs = eigh(L.toarray(), subset_by_index=[0, m - 1])
+    vec_out = f"eigenvectors_{tag}_{value:g}.csv"
+    cols = {"row": rows, **{f"v{i}": vecs[:, i] for i in range(m)}}
+    pd.DataFrame(cols).to_csv(vec_out, index=False, float_format="%.8e")
+    print(f"  done in {time.time() - t0:.1f} s; saved to {vec_out}")
 
 
 if __name__ == "__main__":

@@ -1,70 +1,82 @@
-"""Center the six initial phase-space coordinates (no rescaling).
+"""Center the six initial phase-space coordinates and make them dimensionless.
 
 Keeps only these columns from new_big_results.csv:
-    x_cm, y_cm, z_cm                initial position  [cm]     -> centered
-    px_MeV_c, py_MeV_c, pz_MeV_c    initial momentum  [MeV/c]  -> centered
+    x_cm, y_cm, z_cm                initial position  [cm]     -> (q - mean) / R0
+    px_MeV_c, py_MeV_c, pz_MeV_c    initial momentum  [MeV/c]  -> (q - mean) / P0
     converged                       label                      -> unchanged
 All other columns are dropped.
 
-Each coordinate has its mean over all rows subtracted:  u = q - mean(q).
-Units are unchanged (positions stay in cm, momenta in MeV/c). Output columns
-are named x, y, z, px, py, pz so the file can be used directly as DATA_FILE in
-epsilon_graph.py. The means are written to a JSON file next to the output, so
-the transform is invertible: q = u + mean.
+Scales, computed from the input (all rows, before centering):
+    R0 = median of |r| = sqrt(x^2 + y^2 + z^2)       [cm]
+    P0 = median of |p| = sqrt(px^2 + py^2 + pz^2)    [MeV/c]
+
+Euclidean distance in the output coordinates is then the phase-space distance
+
+    d(i,j)^2 = ||r_i - r_j||^2 / R0^2 + ||p_i - p_j||^2 / P0^2
+
+
+Reads new_big_results.csv and writes centered_results.csv.
 
 Usage:
-    python center.py new_big_results.csv new_big_results_centered.csv
+    python center.py
 """
 
-import argparse
 import json
-from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-# Input column -> output name
-PHASE_COLS = {
-    "x_cm": "x",
-    "y_cm": "y",
-    "z_cm": "z",
-    "px_MeV_c": "px",
-    "py_MeV_c": "py",
-    "pz_MeV_c": "pz",
-}
+# Input column -> (output name, unit)
+POS_COLS = {"x_cm": ("x", "cm"), "y_cm": ("y", "cm"), "z_cm": ("z", "cm")}
+MOM_COLS = {"px_MeV_c": ("px", "MeV/c"), "py_MeV_c": ("py", "MeV/c"),
+            "pz_MeV_c": ("pz", "MeV/c")}
+PHASE_COLS = {**POS_COLS, **MOM_COLS}
 LABEL_COL = "converged"
+INPUT = "new_big_results.csv"
+OUTPUT = "centered_results.csv"
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("input", type=Path)
-    ap.add_argument("output", type=Path)
-    args = ap.parse_args()
+    # verify units: they are encoded in the column names
+    header = list(pd.read_csv(INPUT, nrows=0).columns)
+    missing = [c for c in list(PHASE_COLS) + [LABEL_COL] if c not in header]
+    if missing:
+        raise SystemExit(
+            f"{INPUT} is missing {missing}. center.py needs the raw data with "
+            f"positions in cm (x_cm, ...) and momenta in MeV/c (px_MeV_c, ...).")
 
-    df = pd.read_csv(args.input, usecols=list(PHASE_COLS) + [LABEL_COL])
-    out = df.rename(columns=PHASE_COLS)
+    df = pd.read_csv(INPUT, usecols=list(PHASE_COLS) + [LABEL_COL])
+    R0 = float(np.median(np.linalg.norm(df[list(POS_COLS)].to_numpy(), axis=1)))
+    P0 = float(np.median(np.linalg.norm(df[list(MOM_COLS)].to_numpy(), axis=1)))
 
-    means = {}
-    for col, name in PHASE_COLS.items():
-        means[name] = float(out[name].mean())
-        out[name] = out[name] - means[name]
-
-    out = out[list(PHASE_COLS.values()) + [LABEL_COL]]
-    out.to_csv(args.output, index=False, float_format="%.10g")
+    out = pd.DataFrame(index=df.index)
+    params = {}
+    for col, (name, unit) in PHASE_COLS.items():
+        scale = R0 if col in POS_COLS else P0
+        mean = float(df[col].mean())
+        out[name] = (df[col] - mean) / scale
+        params[name] = {"mean": mean, "unit": unit, "scale": scale}
+    out[LABEL_COL] = df[LABEL_COL]
+    out.to_csv(OUTPUT, index=False, float_format="%.10g")
 
     meta = {
-        "input": str(args.input),
-        "formula": "u = q - mean",
-        "units": {"x": "cm", "y": "cm", "z": "cm",
-                  "px": "MeV/c", "py": "MeV/c", "pz": "MeV/c"},
+        "input": INPUT,
+        "formula": "u = (q - mean) / scale   (scale = R0 for positions, P0 for momenta)",
+        "R0_cm": R0,
+        "P0_MeV_c": P0,
+        "output_units": "dimensionless",
         "n_rows": len(df),
-        "means": means,
+        "params": params,
     }
-    meta_path = args.output.with_suffix(".centering.json")
-    meta_path.write_text(json.dumps(meta, indent=2))
+    meta_path = "centered_results.centering.json"
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
 
-    print(f"Wrote {args.output} ({len(out)} rows) and {meta_path}")
-    for name, m in means.items():
-        print(f"  {name:>2}: mean = {m:12.4f}  {meta['units'][name]}")
+    print(f"Wrote {OUTPUT} ({len(out)} rows) and {meta_path}")
+    print(f"R0 = median |r| = {R0:.4f} cm,  P0 = median |p| = {P0:.4f} MeV/c")
+    for name, p in params.items():
+        print(f"  {name:>2}: mean = {p['mean']:10.4f} {p['unit']:<5}  "
+              f"scale = {p['scale']:.4f} {p['unit']}")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
-"""Histogram of graph-Laplacian eigenvalues saved by epsilon_graph.py.
+"""Plot graph-Laplacian eigenvalues saved by graph.py.
 
-Two panels:
-    left   the full spectrum
-    right  a zoom on the small end, [0, ZOOM_MAX], to see the spike at 0
-           (one per connected component) and the first nonzero eigenvalues
+Left:  histogram of the full spectrum.
+Middle: all nonzero eigenvalues in order, log scale.
+Right: the first 100 nonzero eigenvalues in order, log scale; a cluster
+       structure shows up as a few small values, then a jump.
+The terminal shows the number of zero eigenvalues (= connected components) and
+the largest jumps lambda_{i+1} / lambda_i.
 
-Edit the settings below and rerun:
     python plot_eigenvalues.py
 """
 
@@ -13,19 +14,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-# ---------------- settings ----------------
-EIG_FILE = "eigenvalues_eps20_unnormalized.csv"   # output of epsilon_graph.py
-BINS = 100              # bins in the full-spectrum panel
-ZOOM_MAX = 1.0          # right panel shows eigenvalues in [0, ZOOM_MAX]
-ZOOM_BINS = 100         # bins in the zoom panel
-LOG_Y = True            # log-scale counts (the zero spike dwarfs everything else)
-ZERO_TOL = 1e-8         # |lambda| below this counts as zero
-SAVE_AS = None          # None -> derived from EIG_FILE (.png); or give a filename
-# ------------------------------------------
+EIG_FILE = "eigenvalues_mknn_10_un.csv"   # output of graph.py
 
-BAR = "#257de0"         # single series -> one hue
-TEXT = "#191919"
-MUTED = "#666666"
+BAR, TEXT, MUTED, GRID = "#257de0", "#191919", "#666666", "#e5e5e5"
 
 
 def style(ax):
@@ -34,46 +25,50 @@ def style(ax):
     for side in ("left", "bottom"):
         ax.spines[side].set_color(MUTED)
     ax.tick_params(colors=MUTED)
-    ax.grid(axis="y", color="#e5e5e5", linewidth=0.8)
+    ax.grid(color=GRID, linewidth=0.8)
     ax.set_axisbelow(True)
 
 
 def main():
-    vals = pd.read_csv(EIG_FILE)["eigenvalue"].to_numpy()
-    vals = np.where(np.abs(vals) < ZERO_TOL, 0.0, vals)   # clean -1e-14 noise
-    n, n_zero = len(vals), int((vals == 0).sum())
-    nonzero = vals[vals > 0]
+    vals = np.sort(pd.read_csv(EIG_FILE)["eigenvalue"].to_numpy())
+    n = len(vals)
+    is_zero = np.abs(vals) < 1e-10 * np.abs(vals).max()   # relative tolerance
+    n_zero = int(is_zero.sum())
+    small = vals[~is_zero]
+    idx = n_zero + np.arange(len(small))
+    ratio = small[1:] / small[:-1]
 
-    fig, (ax_full, ax_zoom) = plt.subplots(1, 2, figsize=(12, 4.5))
+    print(f"{EIG_FILE}: {n} eigenvalues, {n_zero} zero -> {n_zero} connected components")
+    print("Largest jumps among the nonzero eigenvalues:")
+    for j in np.argsort(ratio)[::-1][:5]:
+        print(f"  lambda_{idx[j + 1]} / lambda_{idx[j]} = {ratio[j]:.3f}")
 
-    ax_full.hist(vals, bins=BINS, color=BAR, edgecolor="white", linewidth=0.5)
-    ax_full.set_title("Full spectrum", color=TEXT, loc="left")
-    ax_full.set_xlabel("eigenvalue λ", color=TEXT)
-    ax_full.set_ylabel("count", color=TEXT)
+    fig, (ax_hist, ax_seq, ax_first) = plt.subplots(1, 3, figsize=(17, 4.5))
 
-    zoom = vals[vals <= ZOOM_MAX]
-    ax_zoom.hist(zoom, bins=np.linspace(0, ZOOM_MAX, ZOOM_BINS + 1),
-                 color=BAR, edgecolor="white", linewidth=0.5)
-    ax_zoom.set_title(f"Small eigenvalues, 0 ≤ λ ≤ {ZOOM_MAX:g}",
-                      color=TEXT, loc="left")
-    ax_zoom.set_xlabel("eigenvalue λ", color=TEXT)
+    ax_hist.hist(vals, bins=100, color=BAR, edgecolor="white", linewidth=0.5)
+    ax_hist.set_title(f"Full spectrum ({n_zero} zero eigenvalues)", color=TEXT, loc="left")
+    ax_hist.set_xlabel("eigenvalue λ", color=TEXT)
+    ax_hist.set_ylabel("count", color=TEXT)
+    style(ax_hist)
 
-    first = ", ".join(f"{v:.2e}" for v in nonzero[:3])
-    ax_zoom.text(0.98, 0.95,
-                 f"zero eigenvalues: {n_zero}\nsmallest nonzero: {first}",
-                 transform=ax_zoom.transAxes, ha="right", va="top",
-                 color=TEXT, fontsize=9)
+    ax_seq.plot(idx, small, color=BAR, linewidth=2)
+    ax_seq.set_yscale("log")
+    ax_seq.set_title(f"All {len(small)} nonzero eigenvalues", color=TEXT, loc="left")
+    ax_seq.set_xlabel("index i", color=TEXT)
+    ax_seq.set_ylabel("λ_i  (log scale)", color=TEXT)
+    style(ax_seq)
 
-    for ax in (ax_full, ax_zoom):
-        if LOG_Y:
-            ax.set_yscale("log")
-        style(ax)
+    first = small[:100]
+    ax_first.plot(idx[:len(first)], first, color=BAR, linewidth=2, marker="o", markersize=4)
+    ax_first.set_yscale("log")
+    ax_first.set_title(f"First {len(first)} nonzero eigenvalues", color=TEXT, loc="left")
+    ax_first.set_xlabel("index i", color=TEXT)
+    ax_first.set_ylabel("λ_i  (log scale)", color=TEXT)
+    style(ax_first)
 
-    fig.suptitle(f"Laplacian eigenvalues — {EIG_FILE}  (n = {n})",
-                 color=TEXT, x=0.01, ha="left")
+    fig.suptitle(f"Laplacian eigenvalues — {EIG_FILE}", color=TEXT, x=0.01, ha="left")
     fig.tight_layout()
-
-    out = SAVE_AS or EIG_FILE.rsplit(".", 1)[0] + "_hist.png"
+    out = EIG_FILE.rsplit(".", 1)[0] + ".png"
     fig.savefig(out, dpi=150)
     print(f"Saved {out}")
     plt.show()
